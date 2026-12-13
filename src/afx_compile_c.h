@@ -180,6 +180,15 @@ int afx_c_compile_events(const afx_c_event_t *events, uint32_t count,
                          uint32_t duration_ticks, uint32_t tick_rate,
                          const afx_c_zone_t *zones, uint32_t zone_count,
                          afx_c_output_t *out);
+/* As afx_c_compile_events, with a lane per local channel (AICAflow lanes,
+ * which afx_instance_lanes_set moves at run time): lanes holds lane_channels
+ * entries, each below AFX_MAX_FLOW_CHANNELS, at least the channels the flow
+ * uses. */
+int afx_c_compile_events_lanes(const afx_c_event_t *events, uint32_t count,
+                               uint32_t duration_ticks, uint32_t tick_rate,
+                               const afx_c_zone_t *zones, uint32_t zone_count,
+                               const uint8_t *lanes, uint32_t lane_channels,
+                               afx_c_output_t *out);
 /* A bank's payload as the AICA plays it already: a game's own sample bank, say,
  * whose setups name their samples by offsets into it. */
 typedef struct {

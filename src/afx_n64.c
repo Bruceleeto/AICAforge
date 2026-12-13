@@ -400,12 +400,32 @@ static int compile_n64(n64_note_t *notes, uint32_t note_count,
     afx_c_event_t *events = NULL, *optimized = NULL;
     afx_c_zone_t *templates = NULL;
     uint32_t event_count = 0, event_capacity = 0, channel_count = 0, template_count = 0, order = 0, final_tick = duration;
+    uint8_t *lanes = NULL, *sub_channels = NULL; afx_c_note_t *subset = NULL; uint32_t *index = NULL, lane_count = 0;
     if (!notes || !note_count || !zones || !zone_count || !out) return -1;
     scheduled = malloc(note_count * sizeof(*scheduled)); channels = malloc(note_count);
     if (!scheduled || !channels) goto failed;
     for (uint32_t i = 0; i < note_count; ++i) scheduled[i] = notes[i].note;
-    if (afx_c_schedule_notes(scheduled, note_count, 4) ||
-        afx_c_assign_channels(scheduled, note_count, channels, &channel_count)) goto failed;
+    if (afx_c_schedule_notes(scheduled, note_count, 4)) goto failed;
+    /* A lane per source channel, so a player can fade or mute one at run time as
+     * the N64 player's channel controls do: each channel's notes get AICA
+     * channels of their own. Too many in all and the flow shares them, unlaned. */
+    lanes = malloc(AFX_MAX_FLOW_CHANNELS); subset = malloc(note_count * sizeof(*subset)); index = malloc(note_count * sizeof(*index));
+    sub_channels = malloc(note_count);
+    if (!lanes || !subset || !index || !sub_channels) goto failed;
+    for (uint32_t source = 0; source < 16 && lane_count <= AFX_MAX_FLOW_CHANNELS; ++source) {
+        uint32_t count = 0, used = 0;
+        for (uint32_t i = 0; i < note_count; ++i)
+            if (notes[scheduled[i].source_id].source_channel == source) index[count] = i, subset[count++] = scheduled[i];
+        if (!count) continue;
+        if (afx_c_assign_channels(subset, count, sub_channels, &used)) goto failed;
+        for (uint32_t i = 0; i < count; ++i) channels[index[i]] = (uint8_t)(lane_count + sub_channels[i]);
+        for (uint32_t i = 0; i < used && lane_count + i < AFX_MAX_FLOW_CHANNELS; ++i) lanes[lane_count + i] = (uint8_t)source;
+        lane_count += used;
+    }
+    if (lane_count > AFX_MAX_FLOW_CHANNELS) {
+        lane_count = 0;
+        if (afx_c_assign_channels(scheduled, note_count, channels, &channel_count)) goto failed;
+    }
     for (uint32_t i = 0; i < note_count; ++i) {
         n64_note_t *note = notes + scheduled[i].source_id;
         note->note = scheduled[i];
@@ -457,10 +477,14 @@ static int compile_n64(n64_note_t *notes, uint32_t note_count,
         }
     }
     if (afx_c_optimize_events(events, event_count, zones, zone_count, &optimized, &templates, &template_count) ||
-        afx_c_compile_events(optimized, event_count, final_tick, 1000, templates, template_count, out)) goto failed;
-    free(scheduled); free(channels); free(events); free(optimized); free(templates); return 0;
+        (lane_count ? afx_c_compile_events_lanes(optimized, event_count, final_tick, 1000, templates, template_count,
+                                                 lanes, lane_count, out)
+                    : afx_c_compile_events(optimized, event_count, final_tick, 1000, templates, template_count, out))) goto failed;
+    free(scheduled); free(channels); free(events); free(optimized); free(templates);
+    free(lanes); free(subset); free(index); free(sub_channels); return 0;
 failed:
-    free(scheduled); free(channels); free(events); free(optimized); free(templates); return -1;
+    free(scheduled); free(channels); free(events); free(optimized); free(templates);
+    free(lanes); free(subset); free(index); free(sub_channels); return -1;
 }
 
 /* Sound effects use the same ALBank samples as CSeq music, but an ALInstrument

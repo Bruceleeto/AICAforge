@@ -1260,6 +1260,18 @@ int afx_c_compile_events(const afx_c_event_t *input, uint32_t count,
                           zones, zone_count, NULL, NULL, 0, out);
 }
 
+int afx_c_compile_events_lanes(const afx_c_event_t *input, uint32_t count,
+                               uint32_t duration_ticks, uint32_t tick_rate,
+                               const afx_c_zone_t *zones, uint32_t zone_count,
+                               const uint8_t *lanes, uint32_t lane_channels,
+                               afx_c_output_t *out) {
+    if (!lanes) return -1;
+    for (uint32_t i = 0; i < lane_channels; ++i)
+        if (lanes[i] >= AFX_MAX_FLOW_CHANNELS) return -1;
+    return compile_events(input, count, duration_ticks, tick_rate, zones, zone_count,
+                          zones, zone_count, NULL, lanes, lane_channels, out);
+}
+
 int afx_c_compile_events_payload(const afx_c_event_t *input, uint32_t count,
                                  uint32_t duration_ticks, uint32_t tick_rate,
                                  const afx_c_zone_t *zones, uint32_t zone_count,
