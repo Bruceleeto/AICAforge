@@ -192,7 +192,13 @@ static int cache_sample(const bank_t *bank, uint32_t wavetable, int sfx, cached_
             }
             free(candidate);
         }
-        if (!encoded) goto failed;
+        if (!encoded) {
+            /* No smaller coding passes the quality test: keep PCM16 at the first rate. */
+            if (afx_c_resample_pcm16(source, source_frames, bank->rate, rates[0], &resampled, &frames) || !frames ||
+                frames > 65535u || afx_c_encode_sample(resampled, frames, looping, AFX_PCM16, &encoded, &best_bytes, &format))
+                goto failed;
+            rate = rates[0];
+        }
         bytes = best_bytes;
     } else {
         if (afx_c_resample_pcm16(source, source_frames, bank->rate, rate, &resampled, &frames) || !frames || frames > 65535u ||
