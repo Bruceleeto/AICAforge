@@ -80,7 +80,7 @@ static int bank_instrument(const bank_t *bank, uint8_t program, int percussion, 
     if (!at) for (int index = 0; index < bank->instruments && !at; ++index)
         at = be32(bank->control + bank->bank + 12u + (uint32_t)index * 4u);
     if (!within(at, bank->control_bytes, 16) || sbe16(bank->control + at + 14u) < 1 ||
-        sbe16(bank->control + at + 14u) > 1024 ||
+        sbe16(bank->control + at + 14u) > 2048 ||
         !within(at + 16u, bank->control_bytes, (uint32_t)sbe16(bank->control + at + 14u) * 4u)) return -1;
     *out = at; return 0;
 }
@@ -89,7 +89,7 @@ static int bank_program_instrument(const bank_t *bank, uint8_t program, int perc
     uint32_t at = percussion && bank->percussion ? bank->percussion :
                   (program < bank->instruments ? be32(bank->control + bank->bank + 12u + program * 4u) : 0);
     if (!at || !within(at, bank->control_bytes, 16) || sbe16(bank->control + at + 14u) < 1 ||
-        sbe16(bank->control + at + 14u) > 1024 ||
+        sbe16(bank->control + at + 14u) > 2048 ||
         !within(at + 16u, bank->control_bytes, (uint32_t)sbe16(bank->control + at + 14u) * 4u)) return -1;
     *out = at; return 0;
 }
