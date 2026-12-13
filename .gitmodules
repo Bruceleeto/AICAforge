@@ -1,4 +1,4 @@
 [submodule "dependencies/AICAflow"]
 	path = dependencies/AICAflow
-	url = https://github.com/dfchil/AICAflow.git
-	branch = main
+	url = https://github.com/Bruceleeto/AICAflow.git
+	branch = aicaforge-base
