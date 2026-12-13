@@ -559,6 +559,9 @@ static int lower_sfx(const bank_t *bank, unsigned requested, afx_c_event_t **out
         if (start + sample_duration > duration) duration = start + sample_duration;
         cursor_us += (uint32_t)keymap[1] * 33333u;
         next = (uint32_t)keymap[0] + ((uint32_t)(keymap[2] & 0xc0u) << 2);
+        /* Donkey Kong 64 adds keyMin bit 5 as bit 10 of the next sound; only an
+         * instrument of more than 1024 sounds can need it. */
+        if (sound_count > 1024u) next += (uint32_t)(keymap[2] & 0x20u) << 5;
         component = next;
         *out_zone_count = index + 1u;
     }
