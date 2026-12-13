@@ -26,4 +26,13 @@ int afx_c_n64_cseq_notes(const uint8_t *sequence, uint32_t bytes, int sequence_i
                          uint32_t *out_count, afx_n64_automation_t **out_automation,
                          uint32_t *out_automation_count, uint32_t *out_duration);
 
+/* As afx_c_n64_cseq_notes, with where the song loops for ever: the ticks
+ * (at tick_rate) of the start and end of the loop every track plays endlessly,
+ * or UINT32_MAX in both when the song ends. */
+int afx_c_n64_cseq_notes_loop(const uint8_t *sequence, uint32_t bytes, int sequence_index,
+                              uint32_t tick_rate, afx_c_note_t **out_notes,
+                              uint32_t *out_count, afx_n64_automation_t **out_automation,
+                              uint32_t *out_automation_count, uint32_t *out_duration,
+                              uint32_t *out_loop_start, uint32_t *out_loop_end);
+
 #endif

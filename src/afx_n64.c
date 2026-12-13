@@ -391,10 +391,18 @@ static int append_event(afx_c_event_t **events, uint32_t *count, uint32_t *capac
     return 0;
 }
 
+/* Time order, and the order events were made in within a tick, which
+ * afx_c_split_sections needs. */
+static int compare_event_time(const void *left, const void *right) {
+    const afx_c_event_t *a = left, *b = right;
+    if (a->tick != b->tick) return a->tick < b->tick ? -1 : 1;
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+
 static int compile_n64(n64_note_t *notes, uint32_t note_count,
                        const afx_n64_automation_t *automation, uint32_t automation_count,
-                       uint32_t duration, afx_c_zone_t *zones, uint32_t zone_count,
-                       afx_c_output_t *out) {
+                       uint32_t duration, uint32_t loop_start, uint32_t loop_end,
+                       afx_c_zone_t *zones, uint32_t zone_count, afx_c_output_t *out) {
     afx_c_note_t *scheduled = NULL;
     uint8_t *channels = NULL;
     afx_c_event_t *events = NULL, *optimized = NULL;
@@ -404,7 +412,17 @@ static int compile_n64(n64_note_t *notes, uint32_t note_count,
     if (!notes || !note_count || !zones || !zone_count || !out) return -1;
     scheduled = malloc(note_count * sizeof(*scheduled)); channels = malloc(note_count);
     if (!scheduled || !channels) goto failed;
-    for (uint32_t i = 0; i < note_count; ++i) scheduled[i] = notes[i].note;
+    for (uint32_t i = 0; i < note_count; ++i) {
+        /* A song that loops keys every note off by the loop's end: the loop goes
+         * back with the same voices. */
+        afx_c_note_t *note = &notes[i].note;
+        if (loop_end != UINT32_MAX) {
+            if (note->end_tick > loop_end) note->end_tick = loop_end;
+            if (note->release_tick > loop_end) note->release_tick = loop_end;
+            if (note->end_tick <= note->start_tick) note->end_tick = note->release_tick = note->start_tick + 1u;
+        }
+        scheduled[i] = *note;
+    }
     if (afx_c_schedule_notes(scheduled, note_count, 4)) goto failed;
     /* A lane per source channel, so a player can fade or mute one at run time as
      * the N64 player's channel controls do: each channel's notes get AICA
@@ -476,7 +494,25 @@ static int compile_n64(n64_note_t *notes, uint32_t note_count,
             if (append_event(&events, &event_count, &event_capacity, event)) goto failed;
         }
     }
-    if (afx_c_optimize_events(events, event_count, zones, zone_count, &optimized, &templates, &template_count) ||
+    if (loop_end != UINT32_MAX) {
+        /* An intro (unless the loop starts at the top) and the loop, which the
+         * song goes back to for ever: an AFM, which takes the AFX's place. */
+        afx_c_window_t windows[2]; uint16_t song_order[2] = {0, 1}; uint32_t windows_used = 0;
+        afx_c_section_t sections[2]; afx_c_event_t *section_events = NULL;
+        if (loop_start) windows[windows_used++] = (afx_c_window_t){0, loop_start, 0, AFX_JOIN_CONTINUE};
+        windows[windows_used++] = (afx_c_window_t){loop_start, loop_end, 0, AFX_JOIN_CONTINUE};
+        int failed = afx_c_optimize_events(events, event_count, zones, zone_count, &optimized, &templates, &template_count);
+        if (!failed) qsort(optimized, event_count, sizeof(*optimized), compare_event_time);
+        failed = failed ||
+            afx_c_split_sections(optimized, event_count, loop_end, templates, template_count, windows, windows_used,
+                                 song_order, windows_used, windows_used - 1u, &section_events, sections, NULL) ||
+            (lane_count ? afx_c_compile_song_lanes(sections, windows_used, song_order, windows_used, windows_used - 1u,
+                                                   lanes, lane_count, 1000, templates, template_count, out)
+                        : afx_c_compile_song(sections, windows_used, song_order, windows_used, windows_used - 1u,
+                                             1000, templates, template_count, out));
+        free(section_events);
+        if (failed) goto failed;
+    } else if (afx_c_optimize_events(events, event_count, zones, zone_count, &optimized, &templates, &template_count) ||
         (lane_count ? afx_c_compile_events_lanes(optimized, event_count, final_tick, 1000, templates, template_count,
                                                  lanes, lane_count, out)
                     : afx_c_compile_events(optimized, event_count, final_tick, 1000, templates, template_count, out))) goto failed;
@@ -653,18 +689,30 @@ int main(int argc, char **argv) {
     long bank_index = 0;
     if (argc == 7) { bank_index = strtol(argv[6], &end, 10); if (*end || bank_index < 0) return 2; }
     uint8_t *control = NULL, *table = NULL, *sequence = NULL; uint32_t control_bytes, table_bytes, sequence_bytes, raw_count, automation_count, duration, note_count, zone_count;
+    uint32_t loop_start, loop_end;
     afx_c_note_t *raw = NULL; afx_n64_automation_t *automation = NULL; n64_note_t *notes = NULL;
     afx_c_zone_t *zones = NULL; afx_c_output_t output = {0}; bank_t bank; int status = 1;
     char *afb = NULL, *afc = NULL, *afv = NULL;
     if (read_file(argv[1], &control, &control_bytes) || read_file(argv[2], &table, &table_bytes) ||
         read_file(argv[3], &sequence, &sequence_bytes) || bank_open(&bank, control, control_bytes, table, table_bytes, (uint32_t)bank_index) ||
-        afx_c_n64_cseq_notes(sequence, sequence_bytes, (int)index, 1000, &raw, &raw_count,
-                             &automation, &automation_count, &duration) ||
+        afx_c_n64_cseq_notes_loop(sequence, sequence_bytes, (int)index, 1000, &raw, &raw_count,
+                                  &automation, &automation_count, &duration, &loop_start, &loop_end) ||
         lower(&bank, raw, raw_count, automation, automation_count, &notes, &note_count, &zones, &zone_count) ||
-        compile_n64(notes, note_count, automation, automation_count, duration, zones, zone_count, &output)) {
+        compile_n64(notes, note_count, automation, automation_count, duration, loop_start, loop_end, zones, zone_count, &output)) {
         fprintf(stderr, "afx_n64: invalid source or AICA limits exceeded\n"); goto done;
     }
     afb = with_suffix(argv[5], ".afb"); afc = with_suffix(argv[5], ".afc"); afv = with_suffix(argv[5], ".afv");
+    if (output.afm) {
+        /* A song that loops: an AFM beside the AFB, in place of the AFX. */
+        char *afm = with_suffix(argv[5], ".afm");
+        int failed = !afm || !afb || write_file(afm, output.afm, output.afm_bytes) || write_file(afb, output.afb, output.afb_bytes);
+        free(afm);
+        if (failed) goto done;
+        printf("wrote %s (%u notes, loop %u..%u ms, %u AFM, %u AFB)\n", argv[5], note_count, loop_start, loop_end,
+               output.afm_bytes, output.afb_bytes);
+        status = 0;
+        goto done;
+    }
     if (!afb || !afc || !afv || write_file(argv[5], output.afx, output.afx_bytes) || write_file(afb, output.afb, output.afb_bytes) ||
         write_file(afc, output.afc, output.afc_bytes) || write_file(afv, output.afv, output.afv_bytes)) goto done;
     printf("wrote %s (%u notes, %u AFX, %u AFB, %u AFC, %u AFV)\n", argv[5], note_count, output.afx_bytes, output.afb_bytes, output.afc_bytes, output.afv_bytes);

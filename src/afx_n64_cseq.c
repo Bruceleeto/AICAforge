@@ -71,32 +71,47 @@ static int compare_source_event(const void *left, const void *right) {
     return a->order < b->order ? -1 : a->order > b->order;
 }
 
+typedef struct { uint32_t pos, tick; } mark_t;
+
+/* Where a track's endless loop goes back to: the tick its delta at `target`
+ * counts from. marks holds each delta's position and the tick before it. */
+static uint32_t mark_tick(const mark_t *marks, uint32_t count, uint32_t target) {
+    for (uint32_t i = 0; i < count; ++i) if (marks[i].pos == target) return marks[i].tick;
+    return UINT32_MAX;
+}
+
 static int parse_track(const uint8_t *data, uint32_t bytes, uint32_t offset, uint8_t track,
-                       source_event_t **events, uint32_t *count, uint32_t *capacity) {
+                       source_event_t **events, uint32_t *count, uint32_t *capacity,
+                       uint32_t *loop_start, uint32_t *loop_end) {
     reader_t reader = {.data = data, .bytes = bytes, .pos = offset};
     uint32_t tick = 0, delta, order = 0; uint8_t status = 0;
     loop_state_t loops[64];
-    uint32_t loop_count = 0;
-    if (reader_varlen(&reader, &delta)) return -1;
+    uint32_t loop_count = 0, mark_count = 0, mark_capacity = 0;
+    mark_t *marks = NULL;
+    int result = -1;
+    *loop_start = *loop_end = UINT32_MAX;
+    if (grow((void **)&marks, &mark_capacity, mark_count, sizeof(*marks))) return -1;
+    marks[mark_count++] = (mark_t){offset, 0};
+    if (reader_varlen(&reader, &delta)) { free(marks); return -1; }
     for (uint32_t steps = 0; steps < 1000000u; ++steps) {
-        if (delta > UINT32_MAX - tick) return -1;
+        if (delta > UINT32_MAX - tick) { free(marks); return -1; }
         tick += delta;
         uint8_t byte;
-        if (reader_byte(&reader, &byte)) return -1;
+        if (reader_byte(&reader, &byte)) { free(marks); return -1; }
         if (byte == 0xff) {
             uint8_t meta;
-            if (reader_byte(&reader, &meta)) return -1;
-            if (meta == 0x2f) return 0;
+            if (reader_byte(&reader, &meta)) { free(marks); return -1; }
+            if (meta == 0x2f) { result = 0; break; }
             if (meta == 0x51) {
                 uint8_t a, b, c;
-                if (reader_byte(&reader, &a) || reader_byte(&reader, &b) || reader_byte(&reader, &c)) return -1;
+                if (reader_byte(&reader, &a) || reader_byte(&reader, &b) || reader_byte(&reader, &c)) { free(marks); return -1; }
                 uint32_t tempo = (uint32_t)a << 16 | (uint32_t)b << 8 | c;
                 if (!tempo || append(events, count, capacity,
-                    (source_event_t){.tick = tick, .order = order++, .track = track, .kind = CSEQ_TEMPO, .value = tempo})) return -1;
+                    (source_event_t){.tick = tick, .order = order++, .track = track, .kind = CSEQ_TEMPO, .value = tempo})) { free(marks); return -1; }
                 status = 0;
             } else if (meta == 0x2e) {
                 uint8_t discard;
-                if (reader_byte(&reader, &discard) || reader_byte(&reader, &discard)) return -1;
+                if (reader_byte(&reader, &discard) || reader_byte(&reader, &discard)) { free(marks); return -1; }
                 status = 0;
             } else if (meta == 0x2d) {
                 /* libaudio's compact loop has a mutable repeat byte.  Keep
@@ -106,15 +121,22 @@ static int parse_track(const uint8_t *data, uint32_t bytes, uint32_t offset, uin
                 uint32_t site = reader.pos;
                 if (reader.backup_left || reader_byte(&reader, &initial) || reader_byte(&reader, &current) ||
                     reader_byte(&reader, &a) || reader_byte(&reader, &b) ||
-                    reader_byte(&reader, &c) || reader_byte(&reader, &d)) return -1;
-                if (current == 0xff) return 0;
+                    reader_byte(&reader, &c) || reader_byte(&reader, &d)) { free(marks); return -1; }
                 uint32_t distance = (uint32_t)a << 24 | (uint32_t)b << 16 | (uint32_t)c << 8 | d;
+                if (current == 0xff) {
+                    /* Endless: the track plays [loop_start, loop_end) for ever. */
+                    if (distance && distance <= reader.pos - offset) {
+                        *loop_start = mark_tick(marks, mark_count, reader.pos - distance);
+                        if (*loop_start != UINT32_MAX) *loop_end = tick;
+                    }
+                    result = 0; break;
+                }
                 if (distance) {
-                    if (distance > reader.pos - offset) return -1;
+                    if (distance > reader.pos - offset) { free(marks); return -1; }
                     uint32_t index = 0;
                     while (index < loop_count && loops[index].site != site) ++index;
                     if (index == loop_count) {
-                        if (loop_count == sizeof(loops) / sizeof(loops[0])) return -1;
+                        if (loop_count == sizeof(loops) / sizeof(loops[0])) { free(marks); return -1; }
                         loops[loop_count++] = (loop_state_t){site, current};
                     }
                     if (loops[index].remaining) {
@@ -126,12 +148,12 @@ static int parse_track(const uint8_t *data, uint32_t bytes, uint32_t offset, uin
             }
         } else {
             uint8_t first, second = 0;
-            if (byte & 0x80u) { status = byte; if (reader_byte(&reader, &first)) return -1; }
+            if (byte & 0x80u) { status = byte; if (reader_byte(&reader, &first)) { free(marks); return -1; } }
             else if (status) first = byte;
-            else return -1;
+            else { free(marks); return -1; }
             uint8_t kind = status & 0xf0u, channel = status & 15u;
-            if (kind != 0xc0 && kind != 0xd0 && reader_byte(&reader, &second)) return -1;
-            if (first > 127 || second > 127) return -1;
+            if (kind != 0xc0 && kind != 0xd0 && reader_byte(&reader, &second)) { free(marks); return -1; }
+            if (first > 127 || second > 127) { free(marks); return -1; }
             if (kind == 0x90 && second) {
                 uint32_t duration;
                 if (reader_varlen(&reader, &duration) || append(events, count, capacity,
@@ -139,24 +161,27 @@ static int parse_track(const uint8_t *data, uint32_t bytes, uint32_t offset, uin
                                      .kind = CSEQ_NOTE, .channel = channel, .a = first, .b = second}) ||
                     duration > UINT32_MAX - tick || append(events, count, capacity,
                     (source_event_t){.tick = tick + duration, .order = order++, .track = track,
-                                     .kind = CSEQ_NOTE_OFF, .channel = channel, .a = first})) return -1;
+                                     .kind = CSEQ_NOTE_OFF, .channel = channel, .a = first})) { free(marks); return -1; }
             } else if (kind == 0x80 || (kind == 0x90 && !second)) {
                 if (append(events, count, capacity, (source_event_t){.tick = tick, .order = order++, .track = track,
-                    .kind = CSEQ_NOTE_OFF, .channel = channel, .a = first})) return -1;
+                    .kind = CSEQ_NOTE_OFF, .channel = channel, .a = first})) { free(marks); return -1; }
             } else if (kind == 0xc0) {
                 if (append(events, count, capacity, (source_event_t){.tick = tick, .order = order++, .track = track,
-                    .kind = CSEQ_PROGRAM, .channel = channel, .a = first})) return -1;
+                    .kind = CSEQ_PROGRAM, .channel = channel, .a = first})) { free(marks); return -1; }
             } else if (kind == 0xb0) {
                 if (append(events, count, capacity, (source_event_t){.tick = tick, .order = order++, .track = track,
-                    .kind = CSEQ_CONTROL, .channel = channel, .a = first, .b = second})) return -1;
+                    .kind = CSEQ_CONTROL, .channel = channel, .a = first, .b = second})) { free(marks); return -1; }
             } else if (kind == 0xe0) {
                 if (append(events, count, capacity, (source_event_t){.tick = tick, .order = order++, .track = track,
-                    .kind = CSEQ_PITCH, .channel = channel, .a = first, .b = second})) return -1;
-            } else if (kind != 0x80 && kind != 0xa0 && kind != 0xd0) return -1;
+                    .kind = CSEQ_PITCH, .channel = channel, .a = first, .b = second})) { free(marks); return -1; }
+            } else if (kind != 0x80 && kind != 0xa0 && kind != 0xd0) { free(marks); return -1; }
         }
-        if (reader_varlen(&reader, &delta)) return -1;
+        if (grow((void **)&marks, &mark_capacity, mark_count, sizeof(*marks))) { free(marks); return -1; }
+        marks[mark_count++] = (mark_t){reader.pos, tick};
+        if (reader_varlen(&reader, &delta)) { free(marks); return -1; }
     }
-    return -1;
+    free(marks);
+    return result;
 }
 
 static uint32_t control_tick(uint32_t tick, const source_event_t *events, uint32_t count,
@@ -177,12 +202,24 @@ int afx_c_n64_cseq_notes(const uint8_t *sequence, uint32_t bytes, int sequence_i
                          uint32_t tick_rate, afx_c_note_t **out_notes,
                          uint32_t *out_count, afx_n64_automation_t **out_automation,
                          uint32_t *out_automation_count, uint32_t *out_duration) {
+    uint32_t loop_start, loop_end;
+    return afx_c_n64_cseq_notes_loop(sequence, bytes, sequence_index, tick_rate, out_notes, out_count,
+                                     out_automation, out_automation_count, out_duration, &loop_start, &loop_end);
+}
+
+int afx_c_n64_cseq_notes_loop(const uint8_t *sequence, uint32_t bytes, int sequence_index,
+                              uint32_t tick_rate, afx_c_note_t **out_notes,
+                              uint32_t *out_count, afx_n64_automation_t **out_automation,
+                              uint32_t *out_automation_count, uint32_t *out_duration,
+                              uint32_t *out_loop_start, uint32_t *out_loop_end) {
+    uint32_t loop_start = UINT32_MAX, loop_end = 0, loops = 0;
     const uint8_t *data = sequence; uint32_t length = bytes, division;
     source_event_t *events = NULL; note_node_t *nodes = NULL;
     afx_n64_automation_t *automation = NULL;
     uint32_t event_count = 0, event_capacity = 0, note_count = 0, note_capacity = 0, final_tick = 0;
     if (!sequence || !bytes || !tick_rate || !out_notes || !out_count || !out_automation ||
-        !out_automation_count || !out_duration) return -1;
+        !out_automation_count || !out_duration || !out_loop_start || !out_loop_end) return -1;
+    *out_loop_start = *out_loop_end = UINT32_MAX;
     *out_notes = NULL; *out_count = 0; *out_automation = NULL; *out_automation_count = 0;
     if (sequence_index >= 0) {
         if (bytes < 4 || data[0] != 'S' || data[1] != '1' || (uint32_t)sequence_index >= ((uint32_t)data[2] << 8 | data[3])) goto failed;
@@ -198,7 +235,13 @@ int afx_c_n64_cseq_notes(const uint8_t *sequence, uint32_t bytes, int sequence_i
     for (uint8_t track = 0; track < 16; ++track) {
         uint32_t offset = be32(data + 4u * track);
         if (!offset) continue;
-        if (offset < 68u || offset >= length || parse_track(data, length, offset, track, &events, &event_count, &event_capacity)) goto failed;
+        uint32_t start, end;
+        if (offset < 68u || offset >= length ||
+            parse_track(data, length, offset, track, &events, &event_count, &event_capacity, &start, &end)) goto failed;
+        if (start == UINT32_MAX) continue;
+        ++loops;
+        if (start < loop_start) loop_start = start;
+        if (end > loop_end) loop_end = end;
     }
     if (!event_count) goto failed;
     qsort(events, event_count, sizeof(*events), compare_source_event);
@@ -275,6 +318,13 @@ int afx_c_n64_cseq_notes(const uint8_t *sequence, uint32_t bytes, int sequence_i
             nodes[i].note.end_tick = nodes[i].note.release_tick = nodes[i].note.start_tick + 1u;
         }
         notes[i] = nodes[i].note;
+    }
+    /* The song loops when a track does: the N64 player then plays each
+     * looping track's loop for ever (a song's looping tracks share their loop;
+     * a tempo-only track just ends). */
+    if (loops && loop_end > loop_start) {
+        *out_loop_start = control_tick(loop_start, events, event_count, division, tick_rate);
+        *out_loop_end = control_tick(loop_end, events, event_count, division, tick_rate);
     }
     *out_notes = notes; *out_count = note_count;
     *out_automation = automation; *out_automation_count = automation_count;
